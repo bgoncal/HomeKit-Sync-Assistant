@@ -335,6 +335,7 @@ struct SyncChange: Identifiable, Equatable {
     let homeId: String?
     let targetRoomName: String?
     let extraData: [String: String]?
+    let nameServiceId: String?
     /// For a scene: what each Apple Home accessory does, and the entity it stands for.
     let sceneActions: [SceneAction]?
     let sceneEntityIds: [String: String]?
@@ -343,7 +344,8 @@ struct SyncChange: Identifiable, Equatable {
          accessoryId: String? = nil, roomId: String? = nil,
          newName: String? = nil, homeId: String? = nil,
          targetRoomName: String? = nil, extraData: [String: String]? = nil,
-         sceneActions: [SceneAction]? = nil, sceneEntityIds: [String: String]? = nil) {
+         sceneActions: [SceneAction]? = nil, sceneEntityIds: [String: String]? = nil,
+         nameServiceId: String? = nil) {
         self.sceneActions = sceneActions
         self.sceneEntityIds = sceneEntityIds
         self.id = id
@@ -356,6 +358,7 @@ struct SyncChange: Identifiable, Equatable {
         self.homeId = homeId
         self.targetRoomName = targetRoomName
         self.extraData = extraData
+        self.nameServiceId = nameServiceId
     }
 }
 
@@ -597,6 +600,12 @@ final class SyncEngine: ObservableObject {
     private func staleReason(_ step: UndoStep, context: SyncContext, current: UndoSnapshot) -> String? {
         let home = homeKitManager.home(byId: context.home.id) ?? context.home
         switch step {
+        case .renameService(let accessoryId, let serviceId, _, let written):
+            guard let service = home.accessory(id: accessoryId)?.nameSyncService,
+                  service.id == serviceId else {
+                return "The renamed service is no longer available."
+            }
+            return service.name == written ? nil : "The service was renamed again after the sync."
         case .renameAccessory(let accessoryId, _, let written):
             guard let accessory = home.accessory(id: accessoryId) else { return "A renamed device is no longer in \(home.name)." }
             return accessory.name == written ? nil : "“\(accessory.name)” was renamed again after the sync."
@@ -630,6 +639,13 @@ final class SyncEngine: ObservableObject {
 
     private func perform(_ step: UndoStep, context: SyncContext) async throws {
         switch step {
+        case .renameService(let accessoryId, let serviceId, let name, let written):
+            try await homeKitManager.renameForSync(
+                accessoryId: accessoryId,
+                serviceId: serviceId,
+                newName: name,
+                expectedName: written
+            )
         case .renameAccessory(let accessoryId, let name, _):
             try await homeKitManager.renameAccessory(id: accessoryId, newName: name)
         case .moveAccessory(let accessoryId, let roomId, _):
@@ -758,9 +774,20 @@ final class SyncEngine: ObservableObject {
             guard change.action == .renameAccessory,
                   let accessoryId = change.accessoryId,
                   let newName = change.newName else { return [] }
-            let previousName = homeKitManager.accessory(byId: accessoryId)?.name
-            try await homeKitManager.renameAccessory(id: accessoryId, newName: newName)
-            return previousName.map { [.renameAccessory(accessoryId: accessoryId, name: $0, written: newName)] } ?? []
+            guard let previousName = try await homeKitManager.renameForSync(
+                accessoryId: accessoryId,
+                serviceId: change.nameServiceId,
+                newName: newName
+            ) else { return [] }
+            if let serviceId = change.nameServiceId {
+                return [.renameService(
+                    accessoryId: accessoryId,
+                    serviceId: serviceId,
+                    name: previousName,
+                    written: newName
+                )]
+            }
+            return [.renameAccessory(accessoryId: accessoryId, name: previousName, written: newName)]
 
         case .deviceNamesHomeToHA:
             guard change.action == .renameAccessory,
@@ -1169,19 +1196,16 @@ final class SyncEngine: ObservableObject {
         var changes: [SyncChange] = []
 
         for (index, accessory) in context.home.accessories.enumerated() {
-            progress = SyncProgress(title: "Matching devices", detail: "Device \(index + 1) of \(context.home.accessories.count): \(accessory.name)", completed: index, total: context.home.accessories.count)
+            progress = SyncProgress(title: "Matching devices", detail: "Device \(index + 1) of \(context.home.accessories.count): \(accessory.nameForSync)", completed: index, total: context.home.accessories.count)
             guard let serial = await entityId(for: accessory, in: context),
                   let targetName = nameMap[serial] else { continue }
-            if accessory.name == targetName { continue }
-
-            changes.append(SyncChange(
-                action: .renameAccessory,
-                title: "Rename “\(accessory.name)” in \(context.home.name)",
-                details: "Name \(accessory.name) → \(targetName), taken from \(context.server.name).",
-                accessoryId: accessory.id,
-                newName: targetName,
-                extraData: ["Entity": serial]
-            ))
+            if let change = Self.deviceNameChange(
+                for: accessory, entityId: serial, homeAssistantName: targetName,
+                direction: .homeAssistantToAppleHome,
+                homeName: context.home.name, serverName: context.server.name
+            ) {
+                changes.append(change)
+            }
         }
 
         return result(.deviceNamesHAToHome, context: context, changes: changes)
@@ -1192,22 +1216,64 @@ final class SyncEngine: ObservableObject {
         var changes: [SyncChange] = []
 
         for (index, accessory) in context.home.accessories.enumerated() {
-            progress = SyncProgress(title: "Matching devices", detail: "Device \(index + 1) of \(context.home.accessories.count): \(accessory.name)", completed: index, total: context.home.accessories.count)
+            progress = SyncProgress(title: "Matching devices", detail: "Device \(index + 1) of \(context.home.accessories.count): \(accessory.nameForSync)", completed: index, total: context.home.accessories.count)
             guard let serial = await entityId(for: accessory, in: context),
                   let haName = nameMap[serial] else { continue }
-            if accessory.name == haName { continue }
-
-            changes.append(SyncChange(
-                action: .renameAccessory,
-                title: "Rename “\(haName)” in \(context.server.name)",
-                details: "Name \(haName) → \(accessory.name), taken from \(context.home.name).",
-                accessoryId: serial,
-                newName: accessory.name,
-                extraData: ["Entity": serial]
-            ))
+            if let change = Self.deviceNameChange(
+                for: accessory, entityId: serial, homeAssistantName: haName,
+                direction: .appleHomeToHomeAssistant,
+                homeName: context.home.name, serverName: context.server.name
+            ) {
+                changes.append(change)
+            }
         }
 
         return result(.deviceNamesHomeToHA, context: context, changes: changes)
+    }
+
+    /// Both previews compare the same name and retain the exact destination to write.
+    nonisolated static func deviceNameChange(
+        for accessory: AccessorySummary,
+        entityId: String,
+        homeAssistantName: String,
+        direction: SyncDirection,
+        homeName: String,
+        serverName: String
+    ) -> SyncChange? {
+        guard accessory.nameForSync != homeAssistantName else { return nil }
+        switch direction {
+        case .homeAssistantToAppleHome:
+            return SyncChange(
+                action: .renameAccessory,
+                title: "Rename “\(accessory.nameForSync)” in \(homeName)",
+                details: "Name \(accessory.nameForSync) → \(homeAssistantName), taken from \(serverName).",
+                accessoryId: accessory.id,
+                newName: homeAssistantName,
+                extraData: ["Entity": entityId],
+                nameServiceId: accessory.nameSyncService?.id
+            )
+        case .appleHomeToHomeAssistant:
+            return SyncChange(
+                action: .renameAccessory,
+                title: "Rename “\(homeAssistantName)” in \(serverName)",
+                details: "Name \(homeAssistantName) → \(accessory.nameForSync), taken from \(homeName).",
+                accessoryId: entityId,
+                newName: accessory.nameForSync,
+                extraData: ["Entity": entityId]
+            )
+        }
+    }
+
+    nonisolated static func deviceNameDifference(
+        for accessory: AccessorySummary, homeAssistantName: String
+    ) -> DeviceDifference? {
+        guard accessory.nameForSync != homeAssistantName else { return nil }
+        return DeviceDifference(
+            id: accessory.id,
+            deviceName: accessory.name,
+            appleHomeValue: accessory.nameForSync,
+            homeAssistantValue: homeAssistantName
+        )
     }
 
     // MARK: - Differences
@@ -1258,14 +1324,9 @@ final class SyncEngine: ObservableObject {
                     homeAssistantValue: area.isEmpty ? "No area" : area
                 ))
             }
-            if accessory.name != haName {
+            if let difference = Self.deviceNameDifference(for: accessory, homeAssistantName: haName) {
                 agrees = false
-                result.differentName.append(DeviceDifference(
-                    id: accessory.id,
-                    deviceName: accessory.name,
-                    appleHomeValue: accessory.name,
-                    homeAssistantValue: haName
-                ))
+                result.differentName.append(difference)
             }
             if agrees { result.matchingCount += 1 }
         }

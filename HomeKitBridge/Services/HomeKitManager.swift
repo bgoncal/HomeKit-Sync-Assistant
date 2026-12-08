@@ -229,6 +229,39 @@ final class HomeKitManager: NSObject, ObservableObject {
         refreshHomes()
     }
 
+    /// Revalidate the preview's name target and capture its value immediately before writing.
+    @discardableResult
+    func renameForSync(
+        accessoryId: String,
+        serviceId: String?,
+        newName: String,
+        expectedName: String? = nil
+    ) async throws -> String? {
+        guard let accessory = hkAccessory(byId: accessoryId) else {
+            throw BridgeError.notFound("Accessory not found")
+        }
+
+        let interactive = accessory.services.filter { $0.isUserInteractive }
+        let service = accessory.isBridged && interactive.count == 1 ? interactive.first : nil
+        guard service?.uniqueIdentifier.uuidString == serviceId else {
+            throw BridgeError.badRequest("The device’s services have changed. Preview the sync again.")
+        }
+
+        let previousName = service?.name ?? accessory.name
+        if let expectedName, previousName != expectedName {
+            throw BridgeError.badRequest("The name has changed since the sync.")
+        }
+        guard previousName != newName else { return nil }
+
+        if let service {
+            try await service.updateName(newName)
+        } else {
+            try await accessory.updateName(newName)
+        }
+        refreshHomes()
+        return previousName
+    }
+
     // MARK: - Zones
 
     @discardableResult
@@ -487,7 +520,8 @@ final class HomeKitManager: NSObject, ObservableObject {
                             type: characteristic.characteristicType,
                             value: describe(characteristic.value)
                         )
-                    }
+                    },
+                    isUserInteractive: service.isUserInteractive
                 )
             }
         )

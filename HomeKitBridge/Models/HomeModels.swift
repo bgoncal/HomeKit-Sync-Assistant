@@ -37,13 +37,16 @@ struct ServiceSummary: Identifiable, Equatable, Codable {
     let id: String
     let name: String
     let type: String
+    /// Older summaries do not carry HomeKit’s service classification.
+    let isUserInteractive: Bool?
     let characteristics: [CharacteristicSummary]
 
-    init(id: String = UUID().uuidString, name: String, type: String, characteristics: [CharacteristicSummary] = []) {
+    init(id: String = UUID().uuidString, name: String, type: String, characteristics: [CharacteristicSummary] = [], isUserInteractive: Bool? = nil) {
         self.id = id
         self.name = name
         self.type = type
         self.characteristics = characteristics
+        self.isUserInteractive = isUserInteractive
     }
 }
 
@@ -61,6 +64,18 @@ struct AccessorySummary: Identifiable, Equatable, Codable {
     /// `nil` until the serial number has been read from the accessory.
     var serialNumber: String?
     let services: [ServiceSummary]
+
+    /// Use the service name when a bridged accessory
+    /// exposes exactly one user-interactive service.
+    var nameSyncService: ServiceSummary? {
+        guard isBridged else { return nil }
+        let interactive = services.filter { $0.isUserInteractive == true }
+        return interactive.count == 1 ? interactive.first : nil
+    }
+
+    var nameForSync: String {
+        nameSyncService?.name ?? name
+    }
 
     init(
         id: String = UUID().uuidString,
