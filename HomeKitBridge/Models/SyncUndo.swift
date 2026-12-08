@@ -9,6 +9,8 @@ import Foundation
 enum UndoStep: Codable, Equatable {
     /// Apple Home: give an accessory its old name back.
     case renameAccessory(accessoryId: String, name: String, written: String)
+    /// Apple Home: restore only the service whose name the sync changed.
+    case renameService(accessoryId: String, serviceId: String, name: String, written: String)
     /// Apple Home: put an accessory back in the room it was in.
     case moveAccessory(accessoryId: String, roomId: String, writtenRoomId: String)
     /// Apple Home: remove a room the sync created.
